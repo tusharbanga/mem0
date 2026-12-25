@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import time
@@ -327,6 +328,86 @@ def _build_memory_instance(mocker, memory_cls):
     memory.vector_store = mocker.MagicMock()
     memory.db = mocker.MagicMock()
     return memory
+
+
+def _configure_memory_for_hash_dedup(mocker, memory, text, expiration_date):
+    memory.vector_store.search.return_value = [
+        SimpleNamespace(
+            id="existing-memory",
+            payload={
+                "data": text,
+                "hash": hashlib.md5(text.encode()).hexdigest(),
+                "expiration_date": expiration_date,
+            },
+        ),
+        SimpleNamespace(
+            id="expired-context-memory",
+            payload={"data": "expired context marker", "hash": "another-hash", "expiration_date": "2000-01-01"},
+        ),
+    ]
+    memory.embedding_model.embed_batch.return_value = [[0.1, 0.2, 0.3]]
+    memory.llm.generate_response.return_value = json.dumps({"memory": [{"text": text}]})
+    memory.db.get_last_messages.return_value = []
+    mocker.patch("mem0.memory.main.extract_entities_batch", return_value=[[]])
+    mocker.patch("mem0.memory.main.capture_event")
+
+
+def test_add_recreates_expired_duplicate_and_omits_it_from_prompt(mocker):
+    text = "My meeting is on Tuesday"
+    memory = _build_memory_instance(mocker, Memory)
+    _configure_memory_for_hash_dedup(mocker, memory, text, "2000-01-01")
+
+    result = memory._add_to_vector_store(
+        messages=[{"role": "user", "content": text}], metadata={}, filters={}, infer=True
+    )
+
+    memory.vector_store.insert.assert_called_once()
+    assert result == [{"id": memory.vector_store.insert.call_args.kwargs["ids"][0], "memory": text, "event": "ADD"}]
+    prompt = memory.llm.generate_response.call_args.kwargs["messages"][1]["content"]
+    assert "expired context marker" not in prompt
+
+
+def test_add_still_skips_active_duplicate(mocker):
+    text = "My meeting is on Tuesday"
+    memory = _build_memory_instance(mocker, Memory)
+    _configure_memory_for_hash_dedup(mocker, memory, text, "2999-01-01")
+
+    result = memory._add_to_vector_store(
+        messages=[{"role": "user", "content": text}], metadata={}, filters={}, infer=True
+    )
+
+    memory.vector_store.insert.assert_not_called()
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_async_add_recreates_expired_duplicate_and_omits_it_from_prompt(mocker):
+    text = "My meeting is on Tuesday"
+    memory = _build_memory_instance(mocker, AsyncMemory)
+    _configure_memory_for_hash_dedup(mocker, memory, text, "2000-01-01")
+
+    result = await memory._add_to_vector_store(
+        messages=[{"role": "user", "content": text}], metadata={}, effective_filters={}, infer=True
+    )
+
+    memory.vector_store.insert.assert_called_once()
+    assert result == [{"id": memory.vector_store.insert.call_args.kwargs["ids"][0], "memory": text, "event": "ADD"}]
+    prompt = memory.llm.generate_response.call_args.kwargs["messages"][1]["content"]
+    assert "expired context marker" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_async_add_still_skips_active_duplicate(mocker):
+    text = "My meeting is on Tuesday"
+    memory = _build_memory_instance(mocker, AsyncMemory)
+    _configure_memory_for_hash_dedup(mocker, memory, text, "2999-01-01")
+
+    result = await memory._add_to_vector_store(
+        messages=[{"role": "user", "content": text}], metadata={}, effective_filters={}, infer=True
+    )
+
+    memory.vector_store.insert.assert_not_called()
+    assert result == []
 
 
 def _assert_utc_timestamp(timestamp: str):
